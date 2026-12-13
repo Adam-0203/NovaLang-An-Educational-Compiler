@@ -1,0 +1,196 @@
+"""NovaLang Compiler Explorer. Launch: python -m streamlit run app.py."""
+from __future__ import annotations
+
+import streamlit as st
+from explorer import inspect, execute
+
+try:
+    from streamlit_ace import st_ace
+except ImportError:
+    st_ace = None
+
+EXAMPLES = {
+    "Factorial (recursion)": '''fn factorial(n: int) -> int {
+    if (n <= 1) {
+        return 1;
+    } else {
+        return n * factorial(n - 1);
+    }
+}
+
+fn main() -> int {
+    print(factorial(5));
+    return 0;
+}
+''',
+    "Constant folding": '''fn main() -> int {
+    let x: int = 10;
+    let y: int = 20;
+    print(x + y);
+    return 0;
+}
+''',
+    "Constant branch": '''fn main() -> int {
+    let x: int = 10;
+    if (x > 5) {
+        print(100);
+    } else {
+        print(200);
+    }
+    return 0;
+}
+''',
+    "While loop": '''fn main() -> int {
+    let x: int = 0;
+    while (x < 5) {
+        print(x);
+        x = x + 1;
+    }
+    return 0;
+}
+''',
+    "Integer overflow (runtime error)": '''fn main() -> int {
+    let x: int = 9223372036854775807;
+    print(x + 1);
+    return 0;
+}
+''',
+}
+
+
+def reset_example():
+    """Load the chosen example and invalidate results from older source."""
+    st.session_state.source_text = EXAMPLES[st.session_state.example_choice]
+    st.session_state.compilation = None
+    st.session_state.execution = None
+    st.session_state.error = None
+
+
+def invalidate_results():
+    st.session_state.compilation = None
+    st.session_state.execution = None
+    st.session_state.error = None
+
+
+st.set_page_config(page_title="NovaLang Compiler Explorer", page_icon="🧭", layout="wide")
+st.title("NovaLang Compiler Explorer")
+st.caption("Source → Tokens → AST → Semantic Analysis → IR → Optimization → C11 → GCC")
+st.info("Local development tool: compile and execute only programs you trust. A timeout is not a security sandbox.")
+
+if "example_choice" not in st.session_state:
+    st.session_state.example_choice = next(iter(EXAMPLES))
+if "source_text" not in st.session_state:
+    st.session_state.source_text = EXAMPLES[st.session_state.example_choice]
+if "opt_level" not in st.session_state:
+    st.session_state.opt_level = 2
+
+with st.container():
+    example_col, level_col = st.columns([2, 1])
+    with example_col:
+        st.selectbox("Example program", list(EXAMPLES), key="example_choice", on_change=reset_example)
+    with level_col:
+        st.selectbox(
+            "Optimization level", [0, 1, 2],
+            format_func=lambda n: {0: "O0 — No optimization", 1: "O1 — Local", 2: "O2 — CFG-aware"}[n],
+            key="opt_level", on_change=invalidate_results,
+        )
+
+left, right = st.columns([1, 1.15], gap="large")
+with left:
+    st.subheader("NovaLang source")
+    if st_ace is not None:
+        # Ace's C mode is the closest built-in highlighter for NovaLang's syntax.
+        source = st_ace(
+            value=st.session_state.source_text,
+            language="c_cpp", theme="tomorrow_night", key=f"nova_editor_{st.session_state.example_choice}",
+            height=430, font_size=14, tab_size=4, show_gutter=True,
+            show_print_margin=False, auto_update=True, wrap=True,
+        )
+        source = source if source is not None else st.session_state.source_text
+    else:
+        source = st.text_area("Editor", key="source_text", height=430, label_visibility="collapsed")
+        st.caption("Install `streamlit-ace` for syntax highlighting and line numbers.")
+    compile_clicked = st.button("Analyze and compile", type="primary", use_container_width=True)
+    st.caption("Analysis runs only when you press the button. Execution requires a separate click.")
+
+if compile_clicked:
+    st.session_state.source_text = source
+    try:
+        st.session_state.compilation = inspect(source, opt_level=st.session_state.opt_level)
+        st.session_state.error = None
+        st.session_state.execution = None
+    except Exception as exc:
+        st.session_state.compilation = None
+        st.session_state.execution = None
+        st.session_state.error = f"{type(exc).__name__}: {exc}"
+
+with right:
+    st.subheader("Compiler output")
+    if st.session_state.get("error"):
+        st.error(st.session_state.error)
+    result = st.session_state.get("compilation")
+    if result:
+        st.success(f"Semantic analysis successful. C code generated at O{st.session_state.opt_level}.")
+        tabs = st.tabs([
+            "Tokens", "AST", "AST Graph", "IR", "CFG", "Optimized IR",
+            "Optimized CFG", "Optimization Stats", "Generated C", "Execute",
+        ])
+        with tabs[0]:
+            st.dataframe(
+                [{"line": t.line, "column": t.column, "kind": t.kind, "value": t.value}
+                 for t in result.tokens],
+                use_container_width=True, hide_index=True,
+            )
+        with tabs[1]:
+            st.code(result.ast, language="python")
+        with tabs[2]:
+            st.caption("AST generated by the NovaLang parser. Use the download to inspect large trees.")
+            st.graphviz_chart(result.ast_dot, use_container_width=True)
+            st.download_button("Download AST DOT", result.ast_dot, file_name="ast.dot")
+        with tabs[3]:
+            st.code(result.original_ir, language="text")
+        with tabs[4]:
+            st.caption("Original control-flow graph: green = true, red = false.")
+            st.graphviz_chart(result.cfg_dot, use_container_width=True)
+            st.download_button("Download CFG DOT", result.cfg_dot, file_name="cfg.dot")
+        with tabs[5]:
+            st.code(result.optimized_ir, language="text")
+        with tabs[6]:
+            st.caption(f"Control-flow graph at optimization level O{st.session_state.opt_level}.")
+            st.graphviz_chart(result.optimized_cfg_dot, use_container_width=True)
+            st.download_button("Download optimized CFG DOT", result.optimized_cfg_dot,
+                               file_name="optimized_cfg.dot")
+        with tabs[7]:
+            st.caption({
+                0: "O0: original IR, no optimization.",
+                1: "O1: local constant folding and propagation.",
+                2: "O2: CFG-aware optimization, reachability, liveness, and dead-store elimination.",
+            }[st.session_state.opt_level])
+            a, b, c = st.columns(3)
+            a.metric("Original instructions", result.stats.before)
+            b.metric("Selected-level instructions", result.stats.after)
+            c.metric("IR reduction", f"{result.stats.reduction_percent}%")
+            if result.stats.before:
+                st.progress(min(1.0, max(0.0, result.stats.removed / result.stats.before)))
+            st.info("Instruction-count reduction does not guarantee runtime speedup. Trapping operations and calls must remain observable.")
+        with tabs[8]:
+            st.download_button("Download generated C", result.c_code,
+                               file_name="generated.c", mime="text/x-c")
+            st.code(result.c_code, language="c")
+        with tabs[9]:
+            if st.button("Compile with GCC and run", type="primary"):
+                st.session_state.execution = execute(result.c_code)
+            execution = st.session_state.get("execution")
+            if execution is not None:
+                if execution["returncode"] == 0:
+                    st.success("Program finished successfully (exit code 0).")
+                else:
+                    st.warning(f"Stage: {execution['stage']} | exit code: {execution['returncode']}")
+                st.text_area("Standard output", execution["stdout"], height=150)
+                if execution["stderr"]:
+                    st.code(execution["stderr"], language="text")
+                if execution.get("warnings"):
+                    with st.expander("GCC warnings"):
+                        st.code(execution["warnings"], language="text")
+    elif not st.session_state.get("error"):
+        st.write("Choose an example and press **Analyze and compile** to inspect the pipeline.")
